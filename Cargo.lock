@@ -237,7 +237,6 @@ version = "7.14.6085002"
 dependencies = [
  "libc",
  "libloading",
- "regex",
 ]
 
 [[package]]

@@ -4,55 +4,32 @@ use std::{fs, path::Path};
 
 const HIP_FEATURE_PREFIX: &str = "CARGO_FEATURE_HIP_";
 
-/// Make sure that at least one and only one hip feature is set.
-/// If None are set then we use the passed default version to set the corresponding feature.
-/// Returns the selected HIP patch version.
-fn set_hip_feature(default_version: &str) {
-    let mut enabled_features = Vec::new();
-
+/// Ensure no `hip_<patch>` feature was enabled manually.
+fn ensure_no_manual_hip_feature() {
     for (key, value) in std::env::vars() {
         if key.starts_with(HIP_FEATURE_PREFIX) && value == "1" {
-            enabled_features.push(format!(
-                "hip_{}",
-                key.strip_prefix(HIP_FEATURE_PREFIX).unwrap()
-            ));
+            panic!("Error: HIP_XXX feature detected!\nHIP_XXX features should not be set manually. Remove the feature and change your HIP_PATH environment variable instead.");
         }
-    }
-
-    if enabled_features.is_empty() {
-        let default_hip_feature = format!("hip_{default_version}");
-        println!("cargo:rustc-cfg=feature=\"{default_hip_feature}\"");
-    } else {
-        panic!("Error: HIP_XXX feature detected!\nHIP_XXX features should not be set manually. Remove the feature and change your HIP_PATH environment variable instead.");
     }
 }
 
-fn main() {
-    println!("cargo::rerun-if-changed=build.rs");
-    generate_dynamic_bindings().expect("Should generate dynamic HIP bindings");
-    println!("cargo::rerun-if-env-changed=ROCM_PATH");
-    println!("cargo::rerun-if-env-changed=HIP_PATH");
-    println!("cargo::rerun-if-env-changed={HIP_VERSION_OVERRIDE_ENV}");
-    println!("cargo::rerun-if-env-changed={HIP_VERSION_DEFAULT_ENV}");
-    let hip_patch_override = get_hip_patch_version_from_env(HIP_VERSION_OVERRIDE_ENV, "Cargo.toml")
-        .expect("Should read Cargo.toml");
-    if let Some(patch) = hip_patch_override {
-        set_hip_feature(&patch);
-        return;
+/// Resolve the target HIP patch version from overrides, `hipconfig`, defaults, or the latest shipped feature.
+fn resolve_hip_patch() -> String {
+    if let Some(patch) = get_hip_patch_version_from_env(HIP_VERSION_OVERRIDE_ENV, "Cargo.toml")
+        .expect("Should read Cargo.toml")
+    {
+        return patch;
     }
-    let hip_system_patch = get_hip_patch_version();
-    if let Ok(ref patch) = hip_system_patch {
-        set_hip_feature(patch);
-        return;
+    if let Ok(patch) = get_hip_patch_version() {
+        return patch;
     }
     // There is no 'hipconfig' on the system, so we assume there is no HIP installation available on the system.
     // Nevertheless we still want crates that depend on the bindings to compile even if they don't need to
     // link against the HIP libraries, especially for cargo clippy.
-    let hip_patch_default = get_hip_patch_version_from_env(HIP_VERSION_DEFAULT_ENV, "Cargo.toml")
-        .expect("Should read Cargo.toml");
-    if let Some(patch) = hip_patch_default {
-        set_hip_feature(&patch);
-        return;
+    if let Some(patch) = get_hip_patch_version_from_env(HIP_VERSION_DEFAULT_ENV, "Cargo.toml")
+        .expect("Should read Cargo.toml")
+    {
+        return patch;
     }
     // Without a requested default we use the last version of HIP bindings, i.e. the HIP version that
     // corresponds to last published version of 'cubecl-hip-sys'.
@@ -60,33 +37,43 @@ fn main() {
     println!(
         "cargo::warning=Defaulting to the latest feature of HIP bindings available: {feature}"
     );
-    println!("cargo:rustc-cfg=feature=\"{feature}\"");
+    feature.strip_prefix("hip_").unwrap_or(&feature).to_owned()
 }
 
-/// Convert HIP declarations into wrappers that resolve their symbols at runtime.
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=Cargo.toml");
+    println!("cargo::rerun-if-env-changed=ROCM_PATH");
+    println!("cargo::rerun-if-env-changed=HIP_PATH");
+    println!("cargo::rerun-if-env-changed={HIP_VERSION_OVERRIDE_ENV}");
+    println!("cargo::rerun-if-env-changed={HIP_VERSION_DEFAULT_ENV}");
+
+    ensure_no_manual_hip_feature();
+    let patch = resolve_hip_patch();
+    generate_dynamic_bindings_for_patch(&patch).expect("Should generate dynamic HIP bindings");
+    println!("cargo:rustc-cfg=feature=\"hip_{patch}\"");
+}
+
+/// Convert HIP declarations for the selected patch version into wrappers that resolve their symbols at runtime.
 ///
 /// The generated bindings also contain declarations for a few libc functions. Those are left
 /// untouched; only HIP-prefixed declarations are rewritten.
-fn generate_dynamic_bindings() -> std::io::Result<()> {
+fn generate_dynamic_bindings_for_patch(patch: &str) -> std::io::Result<()> {
     let out_dir = Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR is set")).to_path_buf();
+    let file_name = format!("bindings_{patch}.rs");
+    let path = Path::new("src/bindings").join(&file_name);
 
-    for entry in fs::read_dir("src/bindings")? {
-        let entry = entry?;
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !file_name.starts_with("bindings_")
-            || path.extension().and_then(|ext| ext.to_str()) != Some("rs")
-        {
-            continue;
-        }
-
-        println!("cargo::rerun-if-changed={}", path.display());
-        let source = fs::read_to_string(&path)?;
-        fs::write(out_dir.join(file_name), rewrite_bindings(&source))?;
+    println!("cargo::rerun-if-changed={}", path.display());
+    if !path.is_file() {
+        println!(
+            "cargo::warning=No bindings file found for HIP patch '{patch}' at {}. Set {HIP_VERSION_OVERRIDE_ENV} to a supported patch.",
+            path.display()
+        );
+        return Ok(());
     }
 
+    let source = fs::read_to_string(&path)?;
+    fs::write(out_dir.join(file_name), rewrite_bindings(&source))?;
     Ok(())
 }
 
