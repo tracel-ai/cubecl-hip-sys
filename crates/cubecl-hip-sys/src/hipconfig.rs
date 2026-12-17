@@ -4,14 +4,31 @@ pub const HIPCONFIG: &str = "hipconfig";
 pub const HIP_VERSION_OVERRIDE_ENV: &str = "CUBECL_HIP_SYS_HIP_VERSION_OVERRIDE";
 pub const HIP_VERSION_DEFAULT_ENV: &str = "CUBECL_HIP_SYS_HIP_VERSION_DEFAULT";
 
-/// Read the HIP patch number held by the environment variable `name`, if set.
-/// Panics if the value is not one of the `hip_<patch>` features declared in the cargo file at `path`.
+/// Read and validate the HIP patch number stored in environment variable `name` against the manifest at `path`.
+///
+/// # Assumptions
+///
+/// When environment variable `name` is set, its value is valid UTF-8 and trims to a patch number
+/// declared as a `hip_<patch> = []` feature in the file at `path`.
+///
+/// # Guarantees
+///
+/// Returns `Ok(None)` without reading `path` when environment variable `name` is unset. When
+/// `name` is set and `path` is readable, returns `Ok(Some(patch))` with surrounding whitespace
+/// removed from the variable's value.
+///
+/// # Panics
+///
+/// Panics if environment variable `name` is set to non-UTF-8 bytes, or if its trimmed value does
+/// not match any `hip_<patch> = []` feature in `path`.
 pub fn get_hip_patch_version_from_env<P: AsRef<std::path::Path>>(
     name: &str,
     path: P,
 ) -> std::io::Result<Option<String>> {
-    let Ok(value) = std::env::var(name) else {
-        return Ok(None);
+    let value = match std::env::var(name) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => panic!("{name} is not valid UTF-8"),
     };
     let supported = extract_hip_patches_from_contents(&std::fs::read_to_string(path)?);
     Ok(Some(validate_hip_patch(name, &value, &supported)))
@@ -28,71 +45,158 @@ fn validate_hip_patch(name: &str, value: &str, supported: &[String]) -> String {
     patch.to_owned()
 }
 
-/// Retrieve the ROCM_PATH with `hipconfig -R` command.
+/// Query the ROCm installation root via `hipconfig -R`.
+///
+/// # Assumptions
+///
+/// When `hipconfig` is present in `PATH`, invoking `hipconfig -R` succeeds without OS execution
+/// errors and writes nothing to stderr.
+///
+/// # Guarantees
+///
+/// Returns `Err` with [`std::io::ErrorKind::NotFound`] when `hipconfig` is absent from `PATH`.
+/// Otherwise returns stdout trimmed of surrounding whitespace with invalid UTF-8 lossily replaced.
+///
+/// # Panics
+///
+/// Panics if `hipconfig` fails to spawn with an error other than `NotFound`, or writes any output
+/// to stderr.
 pub fn get_rocm_path() -> std::io::Result<String> {
     exec_hipconfig(&["-R"])
 }
 
-/// Retrieve the HIP_PATH with `hipconfig -p` command.
+/// Query the HIP installation root via `hipconfig -p`.
+///
+/// # Assumptions
+///
+/// When `hipconfig` is present in `PATH`, invoking `hipconfig -p` succeeds without OS execution
+/// errors and writes nothing to stderr.
+///
+/// # Guarantees
+///
+/// Returns `Err` with [`std::io::ErrorKind::NotFound`] when `hipconfig` is absent from `PATH`.
+/// Otherwise returns stdout trimmed of surrounding whitespace with invalid UTF-8 lossily replaced.
+///
+/// # Panics
+///
+/// Panics if `hipconfig` fails to spawn with an error other than `NotFound`, or writes any output
+/// to stderr.
 pub fn get_hip_path() -> std::io::Result<String> {
     exec_hipconfig(&["-p"])
 }
 
-/// Retrieve the HIP patch number from the `hipconfig --version` output
+/// Parse the HIP patch number from `hipconfig --version` output.
+///
+/// # Assumptions
+///
+/// When `hipconfig` is present in `PATH`, invoking `hipconfig --version` succeeds without OS
+/// execution errors, writes nothing to stderr, and emits a `<digits>.<digits>.<digits>-` version
+/// token on stdout.
+///
+/// # Guarantees
+///
+/// Returns `Err` with [`std::io::ErrorKind::NotFound`] when `hipconfig` is absent from `PATH`.
+/// Otherwise returns the third numeric group of the leftmost `<digits>.<digits>.<digits>-` match
+/// in stdout, preserving any leading zeros.
+///
+/// # Panics
+///
+/// Panics if `hipconfig` fails to spawn with an error other than `NotFound`, writes any output to
+/// stderr, or produces stdout without a `<digits>.<digits>.<digits>-` substring.
 pub fn get_hip_patch_version() -> std::io::Result<String> {
     let hip_version = exec_hipconfig(&["--version"])?;
-    parse_hip_patch_number(&hip_version)
+    Ok(parse_hip_patch_number(&hip_version))
 }
 
-/// Return the HIP path suitable for LD_LIBRARY_PATH.
+/// Build the HIP shared-library directory path from `hipconfig -R`.
+///
+/// # Assumptions
+///
+/// When `hipconfig` is present in `PATH`, invoking `hipconfig -R` succeeds without OS execution
+/// errors and writes nothing to stderr.
+///
+/// # Guarantees
+///
+/// Returns `Err` with [`std::io::ErrorKind::NotFound`] when `hipconfig` is absent from `PATH`.
+/// Otherwise appends `/lib` to the trimmed stdout of `hipconfig -R`.
+///
+/// # Panics
+///
+/// Panics if `hipconfig` fails to spawn with an error other than `NotFound`, or writes any output
+/// to stderr.
 pub fn get_hip_ld_library_path() -> std::io::Result<String> {
     let rocm_path = get_rocm_path()?;
     Ok(format!("{rocm_path}/lib"))
 }
 
-/// Return the include path for HIP
+/// Build the HIP header directory path from `hipconfig -p`.
+///
+/// # Assumptions
+///
+/// When `hipconfig` is present in `PATH`, invoking `hipconfig -p` succeeds without OS execution
+/// errors and writes nothing to stderr.
+///
+/// # Guarantees
+///
+/// Returns `Err` with [`std::io::ErrorKind::NotFound`] when `hipconfig` is absent from `PATH`.
+/// Otherwise appends `/include` to the trimmed stdout of `hipconfig -p`.
+///
+/// # Panics
+///
+/// Panics if `hipconfig` fails to spawn with an error other than `NotFound`, or writes any output
+/// to stderr.
 pub fn get_hip_include_path() -> std::io::Result<String> {
     let hip_path = get_hip_path()?;
     Ok(format!("{hip_path}/include"))
 }
 
-/// Read the file at `path`, then return the latest `hip_<patch>` feature if any.
+/// Return the numerically highest `hip_<patch>` feature declared in the manifest at `path`.
+///
+/// # Assumptions
+///
+/// The file at `path` is UTF-8 text whose HIP feature lines follow the `hip_<patch> = []` form
+/// with `<patch>` fitting in `u32`.
+///
+/// # Guarantees
+///
+/// Compares candidate patch numbers numerically rather than lexicographically and preserves the
+/// winning feature's original patch digits. Falls back to `"hip_43482"` and prints a
+/// `cargo::warning=` line when `path` is readable but declares no `hip_<patch> = []` feature.
 pub fn extract_latest_hip_feature_from_path<P: AsRef<std::path::Path>>(
     path: P,
 ) -> std::io::Result<String> {
-    let s = std::fs::read_to_string(path)?;
-    match extract_latest_hip_feature_from_contents(&s) {
-        Some(feature) => Ok(feature),
-        None => {
-            let feature = "hip_43482";
-            println!("cargo::warning=Failed to retrieve the latest feature from 'cubecl-hip-sys' cargo file.\nThis is a bug, open an issue if you can. Fallback to feature '{feature}'.");
-            Ok(feature.to_owned())
-        }
+    let contents = std::fs::read_to_string(path)?;
+    if let Some(feature) = extract_latest_hip_feature_from_contents(&contents) {
+        return Ok(feature);
     }
+    let feature = "hip_43482";
+    println!("cargo::warning=Failed to retrieve the latest feature from 'cubecl-hip-sys' cargo file.\nThis is a bug, open an issue if you can. Fallback to feature '{feature}'.");
+    Ok(feature.to_owned())
 }
 
-/// Execute hipconfig
+/// Run `hipconfig` with `args`, returning trimmed stdout or `ErrorKind::NotFound` if absent from `PATH`.
+///
+/// Assumes `hipconfig`, when present in `PATH`, executes without OS errors and writes nothing to stderr.
 fn exec_hipconfig(args: &[&str]) -> std::io::Result<String> {
-    match Command::new(HIPCONFIG).args(args).output() {
-        Ok(output) => {
-            if output.stderr.is_empty() {
-                Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-            } else {
-                panic!(
-                    "Error executing {HIPCONFIG}. The process returned:\n{}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
-            }
+    let output = match Command::new(HIPCONFIG).args(args).output() {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(missing_hipconfig(error))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            println!("cargo::warning=Could not find '{HIPCONFIG}' in your PATH. You should install ROCm HIP or ensure '{HIPCONFIG}' is available. For more information please visit https://rocm.docs.amd.com/projects/install-on-linux/en/latest/.");
-            Err(e)
-        }
-        Err(e) => panic!(
-            "Failed to run '{HIPCONFIG}' with args '{args:?}', reason: {}",
-            e
-        ),
+        Err(error) => panic!("Failed to run '{HIPCONFIG}' with args '{args:?}', reason: {error}"),
+    };
+    if !output.stderr.is_empty() {
+        panic!(
+            "Error executing {HIPCONFIG}. The process returned:\n{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn missing_hipconfig(error: std::io::Error) -> std::io::Error {
+    println!("cargo::warning=Could not find '{HIPCONFIG}' in your PATH. You should install ROCm HIP or ensure '{HIPCONFIG}' is available. For more information please visit https://rocm.docs.amd.com/projects/install-on-linux/en/latest/.");
+    error
 }
 
 /// Extract every `<patch>` of the `hip_<patch>` features from the given Cargo.toml contents.
@@ -111,59 +215,65 @@ fn parse_hip_feature_line(line: &str) -> Option<String> {
         return None;
     }
     let after_eq = after_prefix[digit_end..].trim_start().strip_prefix('=')?;
-    after_eq
-        .trim_start()
-        .starts_with("[]")
-        .then(|| digits.to_owned())
+    let after_open = after_eq.trim_start().strip_prefix('[')?;
+    let after_close = after_open.trim_start().strip_prefix(']')?;
+    let rest = after_close.trim_start();
+    (rest.is_empty() || rest.starts_with('#')).then(|| digits.to_owned())
 }
 
-/// Extract the latest `hip_<patch>` feature from the given Cargo.toml contents.
-/// Return `Some("hip_<max_patch>")` or `None` if no such feature is found.
+/// Extract the numerically highest `hip_<patch>` feature from `toml`, preserving its patch text.
 fn extract_latest_hip_feature_from_contents(toml: &str) -> Option<String> {
     extract_hip_patches_from_contents(toml)
-        .iter()
-        .filter_map(|patch| patch.parse::<u32>().ok())
-        .max()
-        .map(|patch| format!("hip_{patch}"))
+        .into_iter()
+        .filter_map(|patch| patch.parse::<u32>().ok().map(|number| (number, patch)))
+        .max_by_key(|(number, _)| *number)
+        .map(|(_, patch)| format!("hip_{patch}"))
 }
 
-/// Extract the HIP patch number from hipconfig version output.
-fn parse_hip_patch_number(version: &str) -> std::io::Result<String> {
+/// Extract the HIP patch number from `hipconfig --version` output.
+///
+/// Assumes `version` contains a `<digits>.<digits>.<digits>-` substring.
+fn parse_hip_patch_number(version: &str) -> String {
     if let Some(patch) = extract_patch_before_hyphen(version) {
-        return Ok(patch.to_owned());
+        return patch.to_owned();
     }
-    // cannot parse for the patch number
-    panic!("Error retrieving HIP patch number from value '{version}'")
+    panic!(
+        "Error retrieving HIP patch number from value '{version}': expected '<digits>.<digits>.<digits>-'"
+    )
 }
 
 /// Find the leftmost `<digits>.<digits>.(<digits>)-` match and return the third group.
 fn extract_patch_before_hyphen(version: &str) -> Option<&str> {
-    let bytes = version.as_bytes();
     let mut index = 0;
-    while index < bytes.len() {
-        if !bytes[index].is_ascii_digit() {
-            index += 1;
-            continue;
+    while index < version.len() {
+        match try_match_patch_at(version, index) {
+            Ok(patch) => return Some(patch),
+            Err(next) => index = next,
         }
-        let major_end = advance_digits(bytes, index);
-        if bytes.get(major_end) != Some(&b'.') {
-            index = major_end;
-            continue;
-        }
-        let minor_start = major_end + 1;
-        let minor_end = advance_digits(bytes, minor_start);
-        if minor_end == minor_start || bytes.get(minor_end) != Some(&b'.') {
-            index = minor_end;
-            continue;
-        }
-        let patch_start = minor_end + 1;
-        let patch_end = advance_digits(bytes, patch_start);
-        if patch_end > patch_start && bytes.get(patch_end) == Some(&b'-') {
-            return Some(&version[patch_start..patch_end]);
-        }
-        index = minor_start;
     }
     None
+}
+
+fn try_match_patch_at(version: &str, start: usize) -> Result<&str, usize> {
+    let bytes = version.as_bytes();
+    if !bytes.get(start).is_some_and(u8::is_ascii_digit) {
+        return Err(start.saturating_add(1));
+    }
+    let major_end = advance_digits(bytes, start);
+    if bytes.get(major_end) != Some(&b'.') {
+        return Err(major_end);
+    }
+    let minor_start = major_end + 1;
+    let minor_end = advance_digits(bytes, minor_start);
+    if minor_end == minor_start || bytes.get(minor_end) != Some(&b'.') {
+        return Err(minor_end);
+    }
+    let patch_start = minor_end + 1;
+    let patch_end = advance_digits(bytes, patch_start);
+    if patch_end > patch_start && bytes.get(patch_end) == Some(&b'-') {
+        return Ok(&version[patch_start..patch_end]);
+    }
+    Err(minor_start)
 }
 
 fn advance_digits(bytes: &[u8], mut index: usize) -> usize {
@@ -203,15 +313,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Supported values: 52802, 53211")]
-    fn override_rejects_unknown_patch() {
+    #[should_panic(
+        expected = "is not a supported HIP patch number. Supported values: 52802, 53211"
+    )]
+    fn override_rejects_unsupported_patch() {
         validate_hip_patch(HIP_VERSION_OVERRIDE_ENV, "99999", &supported_patches());
-    }
-
-    #[test]
-    #[should_panic(expected = "not a supported HIP patch number")]
-    fn override_rejects_non_numeric_value() {
-        validate_hip_patch(HIP_VERSION_OVERRIDE_ENV, "7.2.4", &supported_patches());
     }
 
     macro_rules! parse_patch_case {
@@ -222,8 +328,7 @@ mod tests {
                 let result = std::panic::catch_unwind(|| parse_hip_patch_number($input));
                 let output = result.expect("should not panic for valid version");
                 assert_eq!(
-                    output.unwrap(),
-                    $expected,
+                    output, $expected,
                     "parsed patch number should match expected"
                 );
             }
@@ -238,8 +343,7 @@ mod tests {
         };
     }
 
-    parse_patch_case!(parse_patch_standard, "6.4.43482-0f2d60242", Some("43482"));
-    parse_patch_case!(parse_patch_with_rc_suffix, "10.20.54321-rc1", Some("54321"));
+    parse_patch_case!(parse_patch_standard, "10.20.43482-0f2d60242", Some("43482"));
     parse_patch_case!(parse_patch_leading_zeros, "6.4.00099-test", Some("00099"));
     parse_patch_case!(
         parse_patch_with_prefix,
@@ -256,19 +360,52 @@ mod tests {
     parse_patch_case!(parse_patch_missing_patch, "6.4.-test", None);
     parse_patch_case!(parse_patch_completely_invalid, "no numbers", None);
 
-    #[test]
-    fn extract_hip_patches_handles_whitespace_and_ignores_non_empty_lists() {
-        let toml = "\
-[features]
-  hip_51831=[]
-hip_52802 = [] # trailing comment
-hip_ = []
-hip_99999 = [\"other\"]
-# hip_88888 = []
-hip_123abc = []
-";
-        assert_eq!(extract_hip_patches_from_contents(toml), ["51831", "52802"]);
+    macro_rules! extract_patches_case {
+        ($name:ident, $line:expr, $expected:expr) => {
+            #[test]
+            fn $name() {
+                let expected: &[&str] = &$expected;
+                assert_eq!(extract_hip_patches_from_contents($line), expected);
+            }
+        };
     }
+
+    extract_patches_case!(
+        extract_patches_leading_whitespace_compact_eq,
+        "  hip_51831=[]",
+        ["51831"]
+    );
+    extract_patches_case!(
+        extract_patches_spaces_inside_brackets,
+        "hip_52802 = [ ]",
+        ["52802"]
+    );
+    extract_patches_case!(
+        extract_patches_trailing_comment,
+        "hip_52802 = [] # trailing comment",
+        ["52802"]
+    );
+    extract_patches_case!(extract_patches_ignores_empty_digits, "hip_ = []", []);
+    extract_patches_case!(
+        extract_patches_ignores_non_empty_list,
+        "hip_99999 = [\"other\"]",
+        []
+    );
+    extract_patches_case!(
+        extract_patches_ignores_commented_feature,
+        "# hip_88888 = []",
+        []
+    );
+    extract_patches_case!(
+        extract_patches_ignores_non_digit_suffix,
+        "hip_123abc = []",
+        []
+    );
+    extract_patches_case!(
+        extract_patches_ignores_trailing_non_comment,
+        "hip_52802 = []extra",
+        []
+    );
 
     macro_rules! latest_hip_feature_case {
         ($name:ident, $contents:expr, $expected:expr) => {
@@ -279,19 +416,6 @@ hip_123abc = []
             }
         };
     }
-
-    latest_hip_feature_case!(
-        latest_hip_feature_standard,
-        r#"[features]
-default = []
-hip_41134 = []
-hip_42131 = []
-hip_42133 = []
-hip_42134 = []
-hip_43482 = []
-"#,
-        Some("hip_43482")
-    );
 
     latest_hip_feature_case!(
         latest_hip_feature_unordered,
@@ -307,31 +431,25 @@ default = []
     );
 
     latest_hip_feature_case!(
-        latest_hip_feature_with_comments,
+        latest_hip_feature_numeric_order,
         r#"[features]
-# Supported HIP patch versions
+hip_9999 = []
 hip_10000 = []
-# legacy
-hip_02000 = []
 "#,
         Some("hip_10000")
     );
 
     latest_hip_feature_case!(
-        latest_hip_feature_no_hip_features,
-        r#"[features]
-default = []
-foo = []
-bar = []
-"#,
-        None
+        latest_hip_feature_preserves_leading_zeros,
+        "[features]\nhip_02000 = []\n",
+        Some("hip_02000")
     );
 
     latest_hip_feature_case!(
-        latest_hip_feature_no_features_section,
-        r#"workspace = true
-name = "example"
-version = "0.1.0"
+        latest_hip_feature_absent,
+        r#"[features]
+default = []
+foo = []
 "#,
         None
     );

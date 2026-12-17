@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 const HIP_FEATURE_PREFIX: &str = "CARGO_FEATURE_HIP_";
 
-/// Ensure no `hip_<patch>` feature was enabled manually.
+/// Panics if any `CARGO_FEATURE_HIP_*` environment variable is set to `"1"`.
 fn ensure_no_manual_hip_feature() {
     for (key, value) in std::env::vars() {
         if key.starts_with(HIP_FEATURE_PREFIX) && value == "1" {
@@ -14,6 +14,8 @@ fn ensure_no_manual_hip_feature() {
 }
 
 /// Resolve the target HIP patch version from overrides, `hipconfig`, defaults, or the latest shipped feature.
+///
+/// Assumes `Cargo.toml` is readable in the current working directory.
 fn resolve_hip_patch() -> String {
     if let Some(patch) = get_hip_patch_version_from_env(HIP_VERSION_OVERRIDE_ENV, "Cargo.toml")
         .expect("Should read Cargo.toml")
@@ -33,7 +35,8 @@ fn resolve_hip_patch() -> String {
     }
     // Without a requested default we use the last version of HIP bindings, i.e. the HIP version that
     // corresponds to last published version of 'cubecl-hip-sys'.
-    let feature = extract_latest_hip_feature_from_path("Cargo.toml").unwrap();
+    let feature =
+        extract_latest_hip_feature_from_path("Cargo.toml").expect("Should read Cargo.toml");
     println!(
         "cargo::warning=Defaulting to the latest feature of HIP bindings available: {feature}"
     );
@@ -50,31 +53,34 @@ fn main() {
 
     ensure_no_manual_hip_feature();
     let patch = resolve_hip_patch();
-    generate_dynamic_bindings_for_patch(&patch).expect("Should generate dynamic HIP bindings");
-    println!("cargo:rustc-cfg=feature=\"hip_{patch}\"");
+    if generate_dynamic_bindings_for_patch(&patch).expect("Should generate dynamic HIP bindings") {
+        println!("cargo:rustc-cfg=feature=\"hip_{patch}\"");
+    }
 }
 
 /// Convert HIP declarations for the selected patch version into wrappers that resolve their symbols at runtime.
 ///
-/// The generated bindings also contain declarations for a few libc functions. Those are left
+/// Returns `Ok(true)` if bindings for `patch` were generated, or `Ok(false)` if no matching
+/// bindings file exists under `src/bindings`. Declarations for libc functions are left
 /// untouched; only HIP-prefixed declarations are rewritten.
-fn generate_dynamic_bindings_for_patch(patch: &str) -> std::io::Result<()> {
+fn generate_dynamic_bindings_for_patch(patch: &str) -> std::io::Result<bool> {
     let out_dir = Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR is set")).to_path_buf();
     let file_name = format!("bindings_{patch}.rs");
     let path = Path::new("src/bindings").join(&file_name);
 
-    println!("cargo::rerun-if-changed={}", path.display());
     if !path.is_file() {
+        println!("cargo::rerun-if-changed=src/bindings");
         println!(
             "cargo::warning=No bindings file found for HIP patch '{patch}' at {}. Set {HIP_VERSION_OVERRIDE_ENV} to a supported patch.",
             path.display()
         );
-        return Ok(());
+        return Ok(false);
     }
 
+    println!("cargo::rerun-if-changed={}", path.display());
     let source = fs::read_to_string(&path)?;
     fs::write(out_dir.join(file_name), rewrite_bindings(&source))?;
-    Ok(())
+    Ok(true)
 }
 
 fn rewrite_bindings(source: &str) -> String {
